@@ -252,23 +252,6 @@ def main():
                 print("[Warn] 未找到 Restart 按钮")
                 notify_telegram(False, "重启", "未找到 Restart 按钮", "04_console_page.png")
 
-            # ==================== Phase 7: 发送指令 ====================
-            print("[Step] 等待重启并输入指令...")
-            time.sleep(10)
-
-            cmd_sel = 'input[placeholder="Type a command..."]'
-            if sb.is_element_visible(cmd_sel):
-                sb.type(cmd_sel, "working properly")
-                sb.press_keys(cmd_sel, '\n')
-                print("[Step] 已输入指令: working properly")
-                time.sleep(3)
-                sb.save_screenshot("05_cmd_executed.png")
-                notify_telegram(True, "指令执行", "已输入 working properly", "05_cmd_executed.png")
-            else:
-                print("[Warn] 未找到指令输入框")
-                sb.save_screenshot("05_no_input.png")
-                notify_telegram(False, "指令输入", "未找到命令输入框", "05_no_input.png")
-
         except Exception as e:
             print(f"[Error] 流程异常: {e}")
             try:
