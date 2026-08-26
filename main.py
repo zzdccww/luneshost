@@ -9,7 +9,7 @@ from seleniumbase import SB
 load_dotenv()
 
 LOGIN_URL = 'https://betadash.lunes.host'
-SERVER_ID = '50692'
+SERVER_ID = '94046'
 SERVER_URL = f'/servers/{SERVER_ID}'
 
 
