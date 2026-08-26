@@ -63,7 +63,7 @@ def setup_display():
 def main():
     username = get_env_or_throw('LUNES_USER')
     password = get_env_or_throw('LUNES_PASS')
-    proxy = os.getenv('CHROME_PROXY')
+    proxy = os.getenv('CHROME_PROXY') or None
 
     display = setup_display()
 
