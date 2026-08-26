@@ -45,10 +45,17 @@ def _tls_block(security, q, sni_default):
 def _transport_block(net_type, q):
     """构造 sing-box transport 配置块；tcp/raw 返回 None（无需 transport）。"""
     if net_type == "ws":
-        t = {"type": "ws", "path": unquote(q.get("path", "/"))}
+        # 拆分 path 的 ?ed=N 早期数据参数：xray 自动识别，sing-box 需显式字段
+        raw_path = unquote(q.get("path", "/"))
+        ws_path, _, ws_query = raw_path.partition("?")
+        t = {"type": "ws", "path": ws_path or "/"}
         host = q.get("host") or q.get("sni") or ""
         if host:
             t["headers"] = {"Host": host}
+        ed = parse_qs(ws_query).get("ed", [None])[0]
+        if ed:
+            t["max_early_data"] = int(ed)
+            t["early_data_header_name"] = "Sec-WebSocket-Protocol"
         return t
     if net_type == "grpc":
         return {"type": "grpc",
