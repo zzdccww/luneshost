@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 运行时产物 / CI 生成物
+.env
+*.png
+config.json
+singbox.log
+xray.log
+sing-box
+sing-box-*/
+sing-box-*.tar.gz
+xray/

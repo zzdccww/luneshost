@@ -1,0 +1,88 @@
+name: Lunes Host Auto Restart
+
+on:
+  workflow_dispatch:
+  schedule:
+   # 每周一10：30点运行，可自行调整
+    - cron: '30 10 * * 1'
+
+jobs:
+  restart-server:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Start Proxy Tunnel
+        env:
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+        run: |
+          if [ -z "$PROXY_URL" ]; then
+            echo "⚠️ PROXY_URL 未设置，跳过代理隧道，main.py 将直连出网"
+            exit 0
+          fi
+          SINGBOX_VER="1.11.0"
+          echo "📦 下载 sing-box v${SINGBOX_VER}..."
+          wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
+          tar -xzf "sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
+          mv "sing-box-${SINGBOX_VER}-linux-amd64/sing-box" ./sing-box
+          chmod +x ./sing-box
+          echo "🔗 解析代理协议..."
+          python3 proxy_handler.py
+          if [ -f config.json ]; then
+            echo "✅ 代理配置已生成"
+            nohup ./sing-box run -c config.json > singbox.log 2>&1 &
+            sleep 5
+            echo "✅ Proxy tunnel started"
+            # 隧道就绪后才注入代理 env，供后续 Run 步骤使用（PROXY_URL 为空时此处不会执行）
+            {
+              echo "CHROME_PROXY=http://127.0.0.1:8118"
+              echo "HTTP_PROXY=http://127.0.0.1:8118"
+              echo "HTTPS_PROXY=http://127.0.0.1:8118"
+              echo "NO_PROXY=localhost,127.0.0.1"
+            } >> "$GITHUB_ENV"
+          else
+            echo "❌ 代理配置生成失败"
+            exit 1
+          fi
+
+      - name: Run Automation Script
+        env:
+          # 业务凭据
+          LUNES_USER: ${{ secrets.LUNES_USER }}
+          LUNES_PASS: ${{ secrets.LUNES_PASS }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+
+          # 代理 env（CHROME_PROXY / HTTP_PROXY / HTTPS_PROXY / NO_PROXY）由 Start Proxy
+          # Tunnel 步骤在隧道就绪后写入 $GITHUB_ENV；PROXY_URL 为空则不注入，main.py 直连出网
+        run: |
+          python main.py
+
+      - name: Stop Proxy Tunnel
+        if: always()
+        run: |
+          pkill -f "sing-box run" 2>/dev/null || true
+          echo "--- singbox.log ---"
+          tail -n 200 singbox.log 2>/dev/null || true
+
+      - name: Upload Screenshots (On Failure)
+        if: failure() || success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: "*.png"
+          retention-days: 3

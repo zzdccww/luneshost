@@ -1,0 +1,4 @@
+seleniumbase
+pyvirtualdisplay
+requests
+python-dotenv
