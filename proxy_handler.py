@@ -46,7 +46,7 @@ def _transport_block(net_type, q):
     """构造 sing-box transport 配置块；tcp/raw 返回 None（无需 transport）。"""
     if net_type == "ws":
         t = {"type": "ws", "path": unquote(q.get("path", "/"))}
-        host = q.get("host", "")
+        host = q.get("host") or q.get("sni") or ""
         if host:
             t["headers"] = {"Host": host}
         return t
