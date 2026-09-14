@@ -12,6 +12,9 @@ LOGIN_URL = 'https://betadash.lunes.host'
 SERVER_ID = '94046'
 SERVER_URL = f'/servers/{SERVER_ID}'
 
+# Turnstile 盲点击不稳定，整轮登录最多重试的次数
+LOGIN_MAX_ATTEMPTS = 3
+
 
 def get_env_or_throw(name):
     value = os.getenv(name)
@@ -47,6 +50,43 @@ def notify_telegram(ok, stage, msg, screenshot_path=None):
         print(f"[WARN] Telegram 通知发送失败: {e}")
 
 
+def get_turnstile_token(sb):
+    """读取 Turnstile 隐藏字段的 token，未就绪返回空串。"""
+    try:
+        token = sb.get_attribute(
+            'input[name="cf-turnstile-response"]', "value")
+        return token if token and len(token) > 10 else ""
+    except Exception:
+        return ""
+
+
+def click_captcha(sb, label=""):
+    """点击 Turnstile 验证码。
+
+    uc_gui_click_captcha() 走 PyAutoGUI 盲点击虚拟显示坐标，单次成功率不稳定，
+    异常不外抛，由调用方按轮次重试。
+    """
+    print(f"[Step] 处理 Cloudflare Turnstile... {label}".rstrip())
+    try:
+        sb.uc_gui_click_captcha()
+    except Exception as e:
+        print(f"[Warn] Turnstile 点击异常: {e}")
+
+
+def wait_turnstile_token(sb, timeout=30):
+    """轮询等待 Turnstile token 就绪；返回 token（超时为空串）。"""
+    print("[Step] 等待 Turnstile token 就绪...")
+    for _ in range(timeout):
+        token = get_turnstile_token(sb)
+        if token:
+            print(f"[Step] Turnstile token 已就绪 (len={len(token)})")
+            return token
+        time.sleep(1)
+
+    print("[Warn] Turnstile token 等待超时")
+    return ""
+
+
 def setup_display():
     if sys.platform.startswith("linux"):
         try:
@@ -74,39 +114,53 @@ def main():
             print(f"[Step] 访问 {LOGIN_URL}")
             sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
 
-            print("[Step] 处理 Cloudflare Turnstile...")
-            sb.uc_gui_click_captcha()
+            def fill_login_form():
+                sb.assert_element('input[name="email"]', timeout=20)
+                sb.type('input[name="email"]', username)
+                sb.type('input[name="password"]', password)
+
+            def reset_login_page():
+                """重开登录页并重填表单。
+
+                UC 模式下不用 sb.refresh()：裸刷新时 driver 保持连接，
+                正是易被反爬识别的状态；统一走 uc_open_with_reconnect。
+                """
+                sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
+                fill_login_form()
 
             print("[Step] 执行 betadash 登录...")
-            sb.assert_element('input[name="email"]', timeout=20)
-            sb.type('input[name="email"]', username)
-            sb.type('input[name="password"]', password)
+            fill_login_form()
 
-            print("[Step] 等待 Turnstile token 就绪...")
-            for i in range(30):
-                try:
-                    cf_token = sb.get_attribute(
-                        'input[name="cf-turnstile-response"]', "value")
-                    if cf_token and len(cf_token) > 10:
-                        print(f"[Step] Turnstile token 已就绪 (len={len(cf_token)})")
+            # Turnstile 由 PyAutoGUI 盲点击虚拟显示坐标，本身不稳定。
+            # 整轮「点验证码 → 等 token → 提交 → 等跳转」可重复，最多 LOGIN_MAX_ATTEMPTS 轮。
+            for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
+                print(f"[Step] betadash 登录尝试 {attempt}/{LOGIN_MAX_ATTEMPTS}")
+
+                if not get_turnstile_token(sb):
+                    click_captcha(sb, f"betadash 第 {attempt} 轮")
+                    if not wait_turnstile_token(sb, timeout=30):
+                        # token 未就绪时提交必被 CF 拒，直接进入下一轮重点验证码
+                        print("[Warn] token 未就绪，跳过本轮提交")
+                        if attempt < LOGIN_MAX_ATTEMPTS:
+                            sb.refresh()
+                            fill_login_form()
+                        continue
+
+                sb.save_screenshot("01_filled_login.png")
+                sb.click('button[type="submit"]')
+
+                print("[Step] 等待登录跳转...")
+                jumped = False
+                for _ in range(25):
+                    time.sleep(1)
+                    if "login" not in sb.get_current_url():
+                        jumped = True
                         break
-                except Exception:
-                    pass
-                time.sleep(1)
-            else:
-                print("[Warn] Turnstile token 等待超时")
-
-            sb.save_screenshot("01_filled_login.png")
-            sb.click('button[type="submit"]')
-
-            print("[Step] 等待登录跳转...")
-            for i in range(20):
-                time.sleep(1)
-                curr = sb.get_current_url()
-                if "login" not in curr:
-                    print(f"[Step] 登录成功: {curr}")
+                if jumped:
+                    print(f"[Step] 登录成功: {sb.get_current_url()}")
                     break
-            else:
+
+                # 仍在登录页：先判定不可重试的硬失败
                 page_src = sb.get_page_source()
                 if "Invalid" in page_src:
                     notify_telegram(False, "betadash 登录", "凭据无效",
@@ -114,12 +168,19 @@ def main():
                     raise Exception("登录失败: 凭据无效")
                 if "Too many" in page_src:
                     raise Exception("登录失败: 429 请求过频")
-                print("[Info] 仍在登录页, 重试 Turnstile...")
-                sb.uc_gui_click_captcha()
-                time.sleep(5)
-                if "login" in sb.get_current_url():
-                    sb.save_screenshot("99_login_failed.png")
-                    raise Exception(f"登录失败: 仍在 {sb.get_current_url()}")
+
+                print("[Info] 仍在登录页，重置表单后重试")
+                if attempt < LOGIN_MAX_ATTEMPTS:
+                    sb.refresh()
+                    fill_login_form()
+            else:
+                sb.save_screenshot("99_login_failed.png")
+                notify_telegram(False, "betadash 登录",
+                                f"{LOGIN_MAX_ATTEMPTS} 轮 Turnstile 均失败",
+                                "99_login_failed.png")
+                raise Exception(
+                    f"登录失败: {LOGIN_MAX_ATTEMPTS} 轮均未通过 Turnstile，"
+                    f"仍在 {sb.get_current_url()}")
 
             sb.save_screenshot("02_dashboard.png")
             notify_telegram(True, "betadash 登录成功",
