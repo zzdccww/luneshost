@@ -61,31 +61,21 @@ def get_turnstile_token(sb):
 
 
 def click_captcha(sb, label=""):
-    """使用真实鼠标事件点击 Turnstile 复选框中心。"""
+    """等待验证码可见后使用 SeleniumBase 原生 GUI 点选。"""
     print(f"[Step] 处理 Cloudflare Turnstile... {label}".rstrip())
     try:
         widget_sel = ('.g-recaptcha' if sb.is_element_present('.g-recaptcha')
                       else '.cf-turnstile')
-        sb.wait_for_element_visible(widget_sel, timeout=15)
-        rect = sb.execute_script("""
-            const widget = document.querySelector('.g-recaptcha')
-                || document.querySelector('.cf-turnstile');
-            if (!widget) return null;
-            widget.scrollIntoView({block: 'center', inline: 'nearest'});
-            const rect = widget.getBoundingClientRect();
-            return {x: rect.x, y: rect.y, width: rect.width, height: rect.height};
-        """)
-        if not rect or rect["width"] <= 0 or rect["height"] <= 0:
-            raise RuntimeError("Turnstile widget is not visible")
-
-        x = round(rect["x"] + min(21, rect["width"] / 2))
-        y = round(rect["y"] + rect["height"] / 2)
-        print(f"[Debug] Turnstile checkbox click: ({x}, {y})")
-        for event_type in ("mouseMoved", "mousePressed", "mouseReleased"):
-            params = {"type": event_type, "x": x, "y": y}
-            if event_type != "mouseMoved":
-                params.update({"button": "left", "clickCount": 1})
-            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", params)
+        sb.wait_for_element_visible(f'{widget_sel} > div', timeout=15)
+        sb.wait_for_element_present(
+            'input[name="cf-turnstile-response"]', timeout=15)
+        sb.execute_script(
+            "document.querySelector(arguments[0]).scrollIntoView("
+            "{block: 'center', inline: 'nearest'});", widget_sel)
+        time.sleep(1)
+        widget_rect = sb.get_gui_element_rect(widget_sel)
+        print(f"[Debug] Turnstile widget: {widget_sel} {widget_rect}")
+        sb.uc_gui_click_captcha(frame=widget_sel)
     except Exception as e:
         print(f"[Warn] Turnstile 点击异常: {e}")
 
