@@ -61,21 +61,31 @@ def get_turnstile_token(sb):
 
 
 def click_captcha(sb, label=""):
-    """等待验证码渲染并滚动到可见区域后点击，异常交由调用方重试。"""
+    """使用真实鼠标事件点击 Turnstile 复选框中心。"""
     print(f"[Step] 处理 Cloudflare Turnstile... {label}".rstrip())
     try:
         widget_sel = ('.g-recaptcha' if sb.is_element_present('.g-recaptcha')
                       else '.cf-turnstile')
-        sb.wait_for_element_visible(f'{widget_sel} > div', timeout=15)
-        sb.wait_for_element_present(
-            'input[name="cf-turnstile-response"]', timeout=15)
-        sb.execute_script(
-            "document.querySelector(arguments[0]).scrollIntoView("
-            "{block: 'center', inline: 'nearest'});", widget_sel)
-        time.sleep(1)
-        widget_rect = sb.get_gui_element_rect(widget_sel)
-        print(f"[Debug] Turnstile widget: {widget_sel} {widget_rect}")
-        sb.uc_gui_click_captcha(frame=widget_sel)
+        sb.wait_for_element_visible(widget_sel, timeout=15)
+        rect = sb.execute_script("""
+            const widget = document.querySelector('.g-recaptcha')
+                || document.querySelector('.cf-turnstile');
+            if (!widget) return null;
+            widget.scrollIntoView({block: 'center', inline: 'nearest'});
+            const rect = widget.getBoundingClientRect();
+            return {x: rect.x, y: rect.y, width: rect.width, height: rect.height};
+        """)
+        if not rect or rect["width"] <= 0 or rect["height"] <= 0:
+            raise RuntimeError("Turnstile widget is not visible")
+
+        x = round(rect["x"] + min(21, rect["width"] / 2))
+        y = round(rect["y"] + rect["height"] / 2)
+        print(f"[Debug] Turnstile checkbox click: ({x}, {y})")
+        for event_type in ("mouseMoved", "mousePressed", "mouseReleased"):
+            params = {"type": event_type, "x": x, "y": y}
+            if event_type != "mouseMoved":
+                params.update({"button": "left", "clickCount": 1})
+            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", params)
     except Exception as e:
         print(f"[Warn] Turnstile 点击异常: {e}")
 
@@ -126,16 +136,18 @@ def main():
                 sb.type('input[name="email"]', username)
                 sb.type('input[name="password"]', password)
 
-            def reset_login_page():
+            def reset_login_page(attempt):
                 """重开登录页并重填表单。
 
                 UC 模式下不用 sb.refresh()：裸刷新时 driver 保持连接，
                 正是易被反爬识别的状态；统一走 uc_open_with_reconnect。
                 """
                 sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
+                click_captcha(sb, f"betadash 第 {attempt} 轮")
                 fill_login_form()
 
             print("[Step] 执行 betadash 登录...")
+            click_captcha(sb, "betadash 第 1 轮")
             fill_login_form()
 
             # Turnstile 由 PyAutoGUI 盲点击虚拟显示坐标，本身不稳定。
@@ -144,18 +156,14 @@ def main():
                 print(f"[Step] betadash 登录尝试 {attempt}/{LOGIN_MAX_ATTEMPTS}")
 
                 token = get_turnstile_token(sb)
-                for captcha_attempt in range(1, 3):
-                    if token:
-                        break
-                    click_captcha(
-                        sb, f"betadash 第 {attempt} 轮，第 {captcha_attempt}/2 次")
-                    token = wait_turnstile_token(sb, timeout=15)
+                if not token:
+                    token = wait_turnstile_token(sb, timeout=30)
 
                 if not token:
                     print("[Warn] token 未就绪，跳过本轮提交")
                     sb.save_screenshot(f"01_turnstile_attempt_{attempt}.png")
                     if attempt < LOGIN_MAX_ATTEMPTS:
-                        reset_login_page()
+                        reset_login_page(attempt + 1)
                     continue
 
                 sb.save_screenshot("01_filled_login.png")
@@ -183,7 +191,7 @@ def main():
 
                 print("[Info] 仍在登录页，重置表单后重试")
                 if attempt < LOGIN_MAX_ATTEMPTS:
-                    reset_login_page()
+                    reset_login_page(attempt + 1)
             else:
                 sb.save_screenshot("99_login_failed.png")
                 notify_telegram(False, "betadash 登录",
