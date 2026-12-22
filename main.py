@@ -61,14 +61,21 @@ def get_turnstile_token(sb):
 
 
 def click_captcha(sb, label=""):
-    """点击 Turnstile 验证码。
-
-    uc_gui_click_captcha() 走 PyAutoGUI 盲点击虚拟显示坐标，单次成功率不稳定，
-    异常不外抛，由调用方按轮次重试。
-    """
+    """等待验证码渲染并滚动到可见区域后点击，异常交由调用方重试。"""
     print(f"[Step] 处理 Cloudflare Turnstile... {label}".rstrip())
     try:
-        sb.uc_gui_click_captcha()
+        widget_sel = ('.g-recaptcha' if sb.is_element_present('.g-recaptcha')
+                      else '.cf-turnstile')
+        sb.wait_for_element_visible(f'{widget_sel} > div', timeout=15)
+        sb.wait_for_element_present(
+            'input[name="cf-turnstile-response"]', timeout=15)
+        sb.execute_script(
+            "document.querySelector(arguments[0]).scrollIntoView("
+            "{block: 'center', inline: 'nearest'});", widget_sel)
+        time.sleep(1)
+        widget_rect = sb.get_gui_element_rect(widget_sel)
+        print(f"[Debug] Turnstile widget: {widget_sel} {widget_rect}")
+        sb.uc_gui_click_captcha(frame=widget_sel)
     except Exception as e:
         print(f"[Warn] Turnstile 点击异常: {e}")
 
@@ -136,15 +143,20 @@ def main():
             for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
                 print(f"[Step] betadash 登录尝试 {attempt}/{LOGIN_MAX_ATTEMPTS}")
 
-                if not get_turnstile_token(sb):
-                    click_captcha(sb, f"betadash 第 {attempt} 轮")
-                    if not wait_turnstile_token(sb, timeout=30):
-                        # token 未就绪时提交必被 CF 拒，直接进入下一轮重点验证码
-                        print("[Warn] token 未就绪，跳过本轮提交")
-                        if attempt < LOGIN_MAX_ATTEMPTS:
-                            sb.refresh()
-                            fill_login_form()
-                        continue
+                token = get_turnstile_token(sb)
+                for captcha_attempt in range(1, 3):
+                    if token:
+                        break
+                    click_captcha(
+                        sb, f"betadash 第 {attempt} 轮，第 {captcha_attempt}/2 次")
+                    token = wait_turnstile_token(sb, timeout=15)
+
+                if not token:
+                    print("[Warn] token 未就绪，跳过本轮提交")
+                    sb.save_screenshot(f"01_turnstile_attempt_{attempt}.png")
+                    if attempt < LOGIN_MAX_ATTEMPTS:
+                        reset_login_page()
+                    continue
 
                 sb.save_screenshot("01_filled_login.png")
                 sb.click('button[type="submit"]')
@@ -171,8 +183,7 @@ def main():
 
                 print("[Info] 仍在登录页，重置表单后重试")
                 if attempt < LOGIN_MAX_ATTEMPTS:
-                    sb.refresh()
-                    fill_login_form()
+                    reset_login_page()
             else:
                 sb.save_screenshot("99_login_failed.png")
                 notify_telegram(False, "betadash 登录",
