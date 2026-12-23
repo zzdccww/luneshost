@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   restart-server:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
 
     steps:
       - name: Checkout code
@@ -25,45 +25,47 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Start Proxy Tunnel
+        shell: pwsh
         env:
           PROXY_URL: ${{ secrets.PROXY_URL }}
         run: |
-          if [ -z "$PROXY_URL" ]; then
-            echo "⚠️ PROXY_URL 未设置，跳过代理隧道，main.py 将直连出网"
+          if ([string]::IsNullOrWhiteSpace($env:PROXY_URL)) {
+            Write-Host "⚠️ PROXY_URL 未设置，跳过代理隧道，main.py 将直连出网"
             exit 0
-          fi
-          SINGBOX_VER="1.11.0"
-          echo "📦 下载 sing-box v${SINGBOX_VER}..."
-          wget -q "https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
-          tar -xzf "sing-box-${SINGBOX_VER}-linux-amd64.tar.gz"
-          mv "sing-box-${SINGBOX_VER}-linux-amd64/sing-box" ./sing-box
-          chmod +x ./sing-box
-          echo "🔗 解析代理协议..."
-          python3 proxy_handler.py
-          if [ -f config.json ]; then
-            echo "✅ 代理配置已生成"
-            nohup ./sing-box run -c config.json > singbox.log 2>&1 &
-            sleep 5
-            echo "✅ Proxy tunnel started"
-            # 连通性 + 出口 IP 探测（诊断用；失败仅告警，最终由 main.py 决定）
-            echo "--- 代理连通性测试 ---"
-            EGRESS_IP=$(curl -x http://127.0.0.1:8118 -sS --max-time 20 https://api.ipify.org || echo "N/A")
-            echo "egress IP via proxy: ${EGRESS_IP}"
-            curl -x http://127.0.0.1:8118 -sS -o /dev/null -w "betadash via-proxy HTTP=%{http_code}\n" \
-              --max-time 25 https://betadash.lunes.host || echo "⚠️ 经代理访问 betadash 失败"
-          else
-            echo "❌ 代理配置生成失败"
+          }
+          $SINGBOX_VER = "1.11.0"
+          Write-Host "📦 下载 sing-box v$SINGBOX_VER..."
+          $zipPath = "sing-box-$SINGBOX_VER-windows-amd64.zip"
+          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VER/$zipPath" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath "." -Force
+          Move-Item -Path "sing-box-$SINGBOX_VER-windows-amd64\sing-box.exe" -Destination ".\sing-box.exe" -Force
+          Write-Host "🔗 解析代理协议..."
+          python proxy_handler.py
+          if (Test-Path "config.json") {
+            Write-Host "✅ 代理配置已生成"
+            Start-Process -FilePath ".\sing-box.exe" -ArgumentList "run","-c","config.json" -WindowStyle Hidden -RedirectStandardOutput "singbox.log" -RedirectStandardError "singbox.err.log"
+            Start-Sleep -Seconds 5
+            Write-Host "✅ Proxy tunnel started"
+            Write-Host "--- 代理连通性测试 ---"
+            $EGRESS_IP = (curl.exe -x http://127.0.0.1:8118 -sS --max-time 20 https://api.ipify.org 2>$null)
+            if ($LASTEXITCODE -ne 0 -or -not $EGRESS_IP) { $EGRESS_IP = "N/A" }
+            Write-Host "egress IP via proxy: $EGRESS_IP"
+            curl.exe -x http://127.0.0.1:8118 -sS -o NUL -w "betadash via-proxy HTTP=%{http_code}`n" --max-time 25 https://betadash.lunes.host
+            if ($LASTEXITCODE -ne 0) { Write-Host "⚠️ 经代理访问 betadash 失败" }
+            $global:LASTEXITCODE = 0
+          } else {
+            Write-Host "❌ 代理配置生成失败"
             exit 1
-          fi
+          }
 
       - name: Run Automation Script
         env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
           # 业务凭据
           LUNES_USER: ${{ secrets.LUNES_USER }}
           LUNES_PASS: ${{ secrets.LUNES_PASS }}
@@ -78,10 +80,12 @@ jobs:
 
       - name: Stop Proxy Tunnel
         if: always()
+        shell: pwsh
         run: |
-          pkill -f "sing-box run" 2>/dev/null || true
-          echo "--- singbox.log ---"
-          tail -n 200 singbox.log 2>/dev/null || true
+          Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force
+          Write-Host "--- singbox.log ---"
+          if (Test-Path "singbox.log") { Get-Content "singbox.log" -Tail 100 }
+          if (Test-Path "singbox.err.log") { Get-Content "singbox.err.log" -Tail 100 }
 
       - name: Upload Screenshots (On Failure)
         if: failure() || success()
@@ -93,6 +97,7 @@ jobs:
 
       - name: Cleanup old workflow runs
         if: always()
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

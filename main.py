@@ -14,8 +14,8 @@ SERVER_URL = f'/servers/{SERVER_ID}'
 
 # Turnstile 盲点击不稳定，整轮登录最多重试的次数
 LOGIN_MAX_ATTEMPTS = 3
-# 单轮内原地点击策略：先原生 GUI 点选，若超时未出 token 再用 CDP solve_captcha 补点
-TURNSTILE_CLICK_STRATEGIES = ("gui", "cdp")
+# 单轮内原地点击策略：先 CDP solve_captcha（无需桌面焦点），超时再回退原生 GUI 点选
+TURNSTILE_CLICK_STRATEGIES = ("cdp", "gui")
 
 
 def get_env_or_throw(name):
