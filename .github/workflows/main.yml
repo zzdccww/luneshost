@@ -28,44 +28,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Start Proxy Tunnel
+      - name: Start Proxy Tunnel & Run Automation Script
         shell: pwsh
-        env:
-          PROXY_URL: ${{ secrets.PROXY_URL }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:PROXY_URL)) {
-            Write-Host "⚠️ PROXY_URL 未设置，跳过代理隧道，main.py 将直连出网"
-            exit 0
-          }
-          $SINGBOX_VER = "1.11.0"
-          Write-Host "📦 下载 sing-box v$SINGBOX_VER..."
-          $zipPath = "sing-box-$SINGBOX_VER-windows-amd64.zip"
-          Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VER/$zipPath" -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath "." -Force
-          Move-Item -Path "sing-box-$SINGBOX_VER-windows-amd64\sing-box.exe" -Destination ".\sing-box.exe" -Force
-          Write-Host "🔗 解析代理协议..."
-          python proxy_handler.py
-          if (Test-Path "config.json") {
-            Write-Host "✅ 代理配置已生成"
-            Start-Process -FilePath ".\sing-box.exe" -ArgumentList "run","-c","config.json" -WindowStyle Hidden -RedirectStandardOutput "singbox.log" -RedirectStandardError "singbox.err.log"
-            Start-Sleep -Seconds 5
-            Write-Host "✅ Proxy tunnel started"
-            Write-Host "--- 代理连通性测试 ---"
-            $EGRESS_IP = (curl.exe -x http://127.0.0.1:8118 -sS --max-time 20 https://api.ipify.org 2>$null)
-            if ($LASTEXITCODE -ne 0 -or -not $EGRESS_IP) { $EGRESS_IP = "N/A" }
-            Write-Host "egress IP via proxy: $EGRESS_IP"
-            curl.exe -x http://127.0.0.1:8118 -sS -o NUL -w "betadash via-proxy HTTP=%{http_code}`n" --max-time 25 https://betadash.lunes.host
-            if ($LASTEXITCODE -ne 0) { Write-Host "⚠️ 经代理访问 betadash 失败" }
-            $global:LASTEXITCODE = 0
-          } else {
-            Write-Host "❌ 代理配置生成失败"
-            exit 1
-          }
-
-      - name: Run Automation Script
         env:
           PYTHONUTF8: '1'
           PYTHONIOENCODING: 'utf-8'
+          PROXY_URL: ${{ secrets.PROXY_URL }}
           # 业务凭据
           LUNES_USER: ${{ secrets.LUNES_USER }}
           LUNES_PASS: ${{ secrets.LUNES_PASS }}
@@ -76,16 +44,49 @@ jobs:
           # PROXY_URL 为空 → 值为空串 → main.py 转为 None 直连（Telegram/artifact 始终直连，不走代理）
           CHROME_PROXY: ${{ secrets.PROXY_URL != '' && 'http://127.0.0.1:8118' || '' }}
         run: |
-          python main.py
+          $proxyProc = $null
+          try {
+            if ([string]::IsNullOrWhiteSpace($env:PROXY_URL)) {
+              Write-Host "⚠️ PROXY_URL 未设置，跳过代理隧道，main.py 将直连出网"
+            } else {
+              $SINGBOX_VER = "1.11.0"
+              Write-Host "📦 下载 sing-box v$SINGBOX_VER..."
+              $zipPath = "sing-box-$SINGBOX_VER-windows-amd64.zip"
+              Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$SINGBOX_VER/$zipPath" -OutFile $zipPath
+              Expand-Archive -Path $zipPath -DestinationPath "." -Force
+              Move-Item -Path "sing-box-$SINGBOX_VER-windows-amd64\sing-box.exe" -Destination ".\sing-box.exe" -Force
+              Write-Host "🔗 解析代理协议..."
+              python proxy_handler.py
+              if (-not (Test-Path "config.json")) {
+                Write-Host "❌ 代理配置生成失败"
+                exit 1
+              }
+              Write-Host "✅ 代理配置已生成"
+              $proxyProc = Start-Process -FilePath ".\sing-box.exe" -ArgumentList "run","-c","config.json" -WindowStyle Hidden -PassThru -RedirectStandardOutput "singbox.log" -RedirectStandardError "singbox.err.log"
+              Start-Sleep -Seconds 5
+              Write-Host "✅ Proxy tunnel started (PID=$($proxyProc.Id))"
+              Write-Host "--- 代理连通性测试 ---"
+              $EGRESS_IP = (curl.exe -x http://127.0.0.1:8118 -sS --max-time 20 https://api.ipify.org 2>$null)
+              if ($LASTEXITCODE -ne 0 -or -not $EGRESS_IP) { $EGRESS_IP = "N/A" }
+              Write-Host "egress IP via proxy: $EGRESS_IP"
+              curl.exe -x http://127.0.0.1:8118 -sS -o NUL -w "betadash via-proxy HTTP=%{http_code}`n" --max-time 25 https://betadash.lunes.host
+              if ($LASTEXITCODE -ne 0) { Write-Host "⚠️ 经代理访问 betadash 失败" }
+              $global:LASTEXITCODE = 0
+            }
 
-      - name: Stop Proxy Tunnel
-        if: always()
-        shell: pwsh
-        run: |
-          Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force
-          Write-Host "--- singbox.log ---"
-          if (Test-Path "singbox.log") { Get-Content "singbox.log" -Tail 100 }
-          if (Test-Path "singbox.err.log") { Get-Content "singbox.err.log" -Tail 100 }
+            python main.py
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          } finally {
+            if ($proxyProc -and -not $proxyProc.HasExited) {
+              Stop-Process -Id $proxyProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            Get-Process -Name "sing-box" -ErrorAction SilentlyContinue | Stop-Process -Force
+            Write-Host "--- singbox.log ---"
+            if (Test-Path "singbox.log") { Get-Content "singbox.log" -Tail 100 }
+            if (Test-Path "singbox.err.log") { Get-Content "singbox.err.log" -Tail 100 }
+          }
 
       - name: Upload Screenshots (On Failure)
         if: failure() || success()
