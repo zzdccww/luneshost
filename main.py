@@ -85,8 +85,8 @@ def click_captcha_cdp(sb, label=""):
                       else '.cf-turnstile')
         sb.cdp.wait_for_element_visible(f'{widget_sel} > div', timeout=15)
         sb.cdp.evaluate(
-            f"const el = document.querySelector({widget_sel!r});"
-            "if (el) el.scrollIntoView({block: 'center', inline: 'nearest'});"
+            f"document.querySelector({widget_sel!r})"
+            "?.scrollIntoView({block: 'center', inline: 'nearest'});"
         )
         time.sleep(1)
         widget_rect = sb.cdp.get_gui_element_rect(widget_sel)
