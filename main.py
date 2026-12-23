@@ -14,8 +14,8 @@ SERVER_URL = f'/servers/{SERVER_ID}'
 
 # Turnstile 盲点击不稳定，整轮登录最多重试的次数
 LOGIN_MAX_ATTEMPTS = 3
-# 单轮内原地重点击 Turnstile 的次数（避免首次点击时验证码仍在加载）
-TURNSTILE_CLICK_RETRIES = 3
+# 单轮内原地点击策略：先原生 GUI 点选，若超时未出 token 再用 CDP solve_captcha 补点
+TURNSTILE_CLICK_STRATEGIES = ("gui", "cdp")
 
 
 def get_env_or_throw(name):
@@ -77,8 +77,29 @@ def get_turnstile_token_cdp(sb):
         return ""
 
 
-def click_captcha_cdp(sb, label=""):
-    """在 CDP 模式下等待验证码容器就绪后使用原生 GUI 点选。"""
+def log_browser_fingerprint_cdp(sb):
+    """打印关键浏览器指纹，便于排查 CI 环境下的 Turnstile 校验差异。"""
+    try:
+        fp = sb.cdp.evaluate("""(() => {
+            const c = document.createElement('canvas');
+            const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+            const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+            return {
+                ua: navigator.userAgent,
+                webdriver: navigator.webdriver,
+                tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                webgl: !!gl,
+                vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+                renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null,
+            };
+        })()""")
+        print(f"[Debug] Browser FP: {fp}")
+    except Exception as e:
+        print(f"[Warn] 读取浏览器指纹失败: {e}")
+
+
+def click_captcha_cdp(sb, label="", mode="gui"):
+    """在 CDP 模式下等待验证码容器就绪后点选 Turnstile。"""
     print(f"[Step] 处理 Cloudflare Turnstile... {label}".rstrip())
     try:
         widget_sel = ('.g-recaptcha' if sb.cdp.is_element_present('.g-recaptcha')
@@ -90,21 +111,25 @@ def click_captcha_cdp(sb, label=""):
         )
         time.sleep(1)
         widget_rect = sb.cdp.get_gui_element_rect(widget_sel)
-        print(f"[Debug] Turnstile widget: {widget_sel} {widget_rect}")
-        sb.cdp.gui_click_captcha()
+        print(f"[Debug] Turnstile widget ({mode}): {widget_sel} {widget_rect}")
+        if mode == "cdp":
+            sb.cdp.solve_captcha()
+        else:
+            sb.cdp.gui_click_captcha()
     except Exception as e:
         print(f"[Warn] Turnstile 点击异常: {e}")
 
 
-def wait_turnstile_token_cdp(sb, timeout=12):
+def wait_turnstile_token_cdp(sb, timeout=24):
     """轮询等待 Turnstile token 就绪；返回 token（超时为空串）。"""
     print("[Step] 等待 Turnstile token 就绪...")
-    for _ in range(timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
         token = get_turnstile_token_cdp(sb)
         if token:
             print(f"[Step] Turnstile token 已就绪 (len={len(token)})")
             return token
-        time.sleep(1)
+        time.sleep(2)
 
     print("[Warn] Turnstile token 等待超时")
     return ""
@@ -131,12 +156,18 @@ def main():
     display = setup_display()
 
     # headless=False = 有头浏览器（依赖 Xvfb 虚拟显示）
-    with SB(uc=True, test=True, locale="en", proxy=proxy, headless=False) as sb:
+    # Linux 无 GPU 环境下开启 SwiftShader WebGL，避免新版 Chrome 禁用软件 WebGL 导致 Turnstile 卡在 Verifying
+    sb_kwargs = dict(uc=True, test=True, locale="en", proxy=proxy, headless=False)
+    if sys.platform.startswith("linux"):
+        sb_kwargs["chromium_arg"] = "--enable-unsafe-swiftshader"
+
+    with SB(**sb_kwargs) as sb:
         try:
             # ==================== Phase 1: betadash 登录 ====================
             # 使用 CDP 模式断开 WebDriver 连接后再加载登录页，配合原生 GUI 点选通过 Turnstile
             print(f"[Step] 访问 {LOGIN_URL} (CDP Mode)")
             sb.activate_cdp_mode(LOGIN_URL)
+            log_browser_fingerprint_cdp(sb)
 
             def fill_login_form_cdp():
                 sb.cdp.wait_for_element_visible('input[name="email"]', timeout=20)
@@ -152,18 +183,19 @@ def main():
                     sb.cdp.open(LOGIN_URL)
                 time.sleep(4)
                 fill_login_form_cdp()
-                time.sleep(3)
+                time.sleep(6)
 
                 token = get_turnstile_token_cdp(sb)
                 if token:
                     print(f"[Step] Turnstile token 已就绪 (len={len(token)})")
                 else:
-                    for click_idx in range(1, TURNSTILE_CLICK_RETRIES + 1):
+                    for click_idx, click_mode in enumerate(TURNSTILE_CLICK_STRATEGIES, 1):
                         click_captcha_cdp(
                             sb,
-                            f"betadash 第 {attempt} 轮，第 {click_idx}/{TURNSTILE_CLICK_RETRIES} 次",
+                            f"betadash 第 {attempt} 轮，第 {click_idx}/{len(TURNSTILE_CLICK_STRATEGIES)} 次 ({click_mode})",
+                            mode=click_mode,
                         )
-                        token = wait_turnstile_token_cdp(sb, timeout=12)
+                        token = wait_turnstile_token_cdp(sb, timeout=24)
                         if token:
                             break
 
