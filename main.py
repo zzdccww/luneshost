@@ -14,6 +14,8 @@ SERVER_URL = f'/servers/{SERVER_ID}'
 
 # Turnstile 盲点击不稳定，整轮登录最多重试的次数
 LOGIN_MAX_ATTEMPTS = 3
+# 单轮内原地重点击 Turnstile 的次数（避免首次点击时验证码仍在加载）
+TURNSTILE_CLICK_RETRIES = 3
 
 
 def get_env_or_throw(name):
@@ -50,41 +52,55 @@ def notify_telegram(ok, stage, msg, screenshot_path=None):
         print(f"[WARN] Telegram 通知发送失败: {e}")
 
 
-def get_turnstile_token(sb):
+def save_screenshot_safe(sb, filename):
+    """兼容 CDP 模式与标准模式的截图辅助。"""
+    try:
+        if getattr(sb, "cdp", None) and not sb.is_connected():
+            sb.cdp.save_screenshot(filename)
+        else:
+            sb.save_screenshot(filename)
+    except Exception:
+        try:
+            sb.cdp.save_screenshot(filename)
+        except Exception:
+            pass
+
+
+def get_turnstile_token_cdp(sb):
     """读取 Turnstile 隐藏字段的 token，未就绪返回空串。"""
     try:
-        token = sb.get_attribute(
-            'input[name="cf-turnstile-response"]', "value")
+        token = sb.cdp.evaluate(
+            'document.querySelector(\'input[name="cf-turnstile-response"]\')?.value || ""'
+        )
         return token if token and len(token) > 10 else ""
     except Exception:
         return ""
 
 
-def click_captcha(sb, label=""):
-    """等待验证码可见后使用 SeleniumBase 原生 GUI 点选。"""
+def click_captcha_cdp(sb, label=""):
+    """在 CDP 模式下等待验证码容器就绪后使用原生 GUI 点选。"""
     print(f"[Step] 处理 Cloudflare Turnstile... {label}".rstrip())
     try:
-        widget_sel = ('.g-recaptcha' if sb.is_element_present('.g-recaptcha')
+        widget_sel = ('.g-recaptcha' if sb.cdp.is_element_present('.g-recaptcha')
                       else '.cf-turnstile')
-        sb.wait_for_element_visible(f'{widget_sel} > div', timeout=15)
-        sb.wait_for_element_present(
-            'input[name="cf-turnstile-response"]', timeout=15)
-        sb.execute_script(
-            "document.querySelector(arguments[0]).scrollIntoView("
-            "{block: 'center', inline: 'nearest'});", widget_sel)
+        sb.cdp.wait_for_element_visible(f'{widget_sel} > div', timeout=15)
+        sb.cdp.evaluate(
+            f"const el = document.querySelector({widget_sel!r});"
+            "if (el) el.scrollIntoView({block: 'center', inline: 'nearest'});"
+        )
         time.sleep(1)
-        widget_rect = sb.get_gui_element_rect(widget_sel)
+        widget_rect = sb.cdp.get_gui_element_rect(widget_sel)
         print(f"[Debug] Turnstile widget: {widget_sel} {widget_rect}")
-        sb.uc_gui_click_captcha(frame=widget_sel)
+        sb.cdp.gui_click_captcha()
     except Exception as e:
         print(f"[Warn] Turnstile 点击异常: {e}")
 
 
-def wait_turnstile_token(sb, timeout=30):
+def wait_turnstile_token_cdp(sb, timeout=12):
     """轮询等待 Turnstile token 就绪；返回 token（超时为空串）。"""
     print("[Step] 等待 Turnstile token 就绪...")
     for _ in range(timeout):
-        token = get_turnstile_token(sb)
+        token = get_turnstile_token_cdp(sb)
         if token:
             print(f"[Step] Turnstile token 已就绪 (len={len(token)})")
             return token
@@ -118,60 +134,60 @@ def main():
     with SB(uc=True, test=True, locale="en", proxy=proxy, headless=False) as sb:
         try:
             # ==================== Phase 1: betadash 登录 ====================
-            print(f"[Step] 访问 {LOGIN_URL}")
-            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
+            # 使用 CDP 模式断开 WebDriver 连接后再加载登录页，配合原生 GUI 点选通过 Turnstile
+            print(f"[Step] 访问 {LOGIN_URL} (CDP Mode)")
+            sb.activate_cdp_mode(LOGIN_URL)
 
-            def fill_login_form():
-                sb.assert_element('input[name="email"]', timeout=20)
-                sb.type('input[name="email"]', username)
-                sb.type('input[name="password"]', password)
-
-            def reset_login_page(attempt):
-                """重开登录页并重填表单。
-
-                UC 模式下不用 sb.refresh()：裸刷新时 driver 保持连接，
-                正是易被反爬识别的状态；统一走 uc_open_with_reconnect。
-                """
-                sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=4)
-                click_captcha(sb, f"betadash 第 {attempt} 轮")
-                fill_login_form()
+            def fill_login_form_cdp():
+                sb.cdp.wait_for_element_visible('input[name="email"]', timeout=20)
+                sb.cdp.type('input[name="email"]', username)
+                sb.cdp.type('input[name="password"]', password)
 
             print("[Step] 执行 betadash 登录...")
-            click_captcha(sb, "betadash 第 1 轮")
-            fill_login_form()
 
-            # Turnstile 由 PyAutoGUI 盲点击虚拟显示坐标，本身不稳定。
-            # 整轮「点验证码 → 等 token → 提交 → 等跳转」可重复，最多 LOGIN_MAX_ATTEMPTS 轮。
+            # 整轮「填表 → 原地最多点击 TURNSTILE_CLICK_RETRIES 次 → 等 token → 提交 → 等跳转」
             for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
                 print(f"[Step] betadash 登录尝试 {attempt}/{LOGIN_MAX_ATTEMPTS}")
+                if attempt > 1:
+                    sb.cdp.open(LOGIN_URL)
+                time.sleep(4)
+                fill_login_form_cdp()
+                time.sleep(3)
 
-                token = get_turnstile_token(sb)
-                if not token:
-                    token = wait_turnstile_token(sb, timeout=30)
+                token = get_turnstile_token_cdp(sb)
+                if token:
+                    print(f"[Step] Turnstile token 已就绪 (len={len(token)})")
+                else:
+                    for click_idx in range(1, TURNSTILE_CLICK_RETRIES + 1):
+                        click_captcha_cdp(
+                            sb,
+                            f"betadash 第 {attempt} 轮，第 {click_idx}/{TURNSTILE_CLICK_RETRIES} 次",
+                        )
+                        token = wait_turnstile_token_cdp(sb, timeout=12)
+                        if token:
+                            break
 
                 if not token:
                     print("[Warn] token 未就绪，跳过本轮提交")
-                    sb.save_screenshot(f"01_turnstile_attempt_{attempt}.png")
-                    if attempt < LOGIN_MAX_ATTEMPTS:
-                        reset_login_page(attempt + 1)
+                    sb.cdp.save_screenshot(f"01_turnstile_attempt_{attempt}.png")
                     continue
 
-                sb.save_screenshot("01_filled_login.png")
-                sb.click('button[type="submit"]')
+                sb.cdp.save_screenshot("01_filled_login.png")
+                sb.cdp.click('button[type="submit"]')
 
                 print("[Step] 等待登录跳转...")
                 jumped = False
                 for _ in range(25):
                     time.sleep(1)
-                    if "login" not in sb.get_current_url():
+                    if "login" not in sb.cdp.get_current_url():
                         jumped = True
                         break
                 if jumped:
-                    print(f"[Step] 登录成功: {sb.get_current_url()}")
+                    print(f"[Step] 登录成功: {sb.cdp.get_current_url()}")
                     break
 
                 # 仍在登录页：先判定不可重试的硬失败
-                page_src = sb.get_page_source()
+                page_src = sb.cdp.get_page_source()
                 if "Invalid" in page_src:
                     notify_telegram(False, "betadash 登录", "凭据无效",
                                     "01_filled_login.png")
@@ -180,20 +196,19 @@ def main():
                     raise Exception("登录失败: 429 请求过频")
 
                 print("[Info] 仍在登录页，重置表单后重试")
-                if attempt < LOGIN_MAX_ATTEMPTS:
-                    reset_login_page(attempt + 1)
             else:
-                sb.save_screenshot("99_login_failed.png")
+                sb.cdp.save_screenshot("99_login_failed.png")
                 notify_telegram(False, "betadash 登录",
                                 f"{LOGIN_MAX_ATTEMPTS} 轮 Turnstile 均失败",
                                 "99_login_failed.png")
                 raise Exception(
                     f"登录失败: {LOGIN_MAX_ATTEMPTS} 轮均未通过 Turnstile，"
-                    f"仍在 {sb.get_current_url()}")
+                    f"仍在 {sb.cdp.get_current_url()}")
 
-            sb.save_screenshot("02_dashboard.png")
+            sb.cdp.save_screenshot("02_dashboard.png")
             notify_telegram(True, "betadash 登录成功",
-                            sb.get_current_url(), "02_dashboard.png")
+                            sb.cdp.get_current_url(), "02_dashboard.png")
+            sb.reconnect(2)
 
             # ==================== Phase 2: 进入服务器详情 ====================
             from urllib.parse import urlparse
@@ -324,10 +339,7 @@ def main():
 
         except Exception as e:
             print(f"[Error] 流程异常: {e}")
-            try:
-                sb.save_screenshot("99_error.png")
-            except Exception:
-                pass
+            save_screenshot_safe(sb, "99_error.png")
             notify_telegram(False, "系统异常", str(e), "99_error.png")
             sys.exit(1)
 
